@@ -1,5 +1,9 @@
 # loblint
 
+<p align="center">
+  <img src="assets/social-preview.png" alt="loblint live BTCUSDT reconnect phantom-fill autopsy and gap-fenced sanitizer" width="100%">
+</p>
+
 Zero-allocation C++20 + Python L2/L3 orderbook feed verifier, passive phantom-fill estimator, and deterministic gap-fenced Parquet / `hftbacktest` sanitizer for Databento DBN, Polymarket CLOB, Hyperliquid, and Binance WebSocket tapes.
 
 A single missed `F_SNAPSHOT` boundary, sequence gap, or uncrossed auction delta corrupts resting limit-order-book state for the remainder of a trading session and fabricates non-existent passive limit fills in backtests. `loblint` streams 64-byte cache-aligned fixed-point events (`10^-9` nano-units) through a slab-allocated C++20 L3/L2 state machine at multi-million events per second, isolates the exact fraction of backtest fills occurring inside corrupted windows, and writes idempotent gap-fenced Parquet or `hftbacktest` v2 `.npz` feeds.
