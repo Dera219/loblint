@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.21.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "loblint"
+version = "0.1.0"
+description = "Zero-allocation C++20 + Python L2/L3 orderbook feed verifier, phantom-fill estimator, and gap-fenced Parquet/hftbacktest sanitizer for Databento DBN, Polymarket CLOB, Hyperliquid, and Binance tapes."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Chidera Onyebu" }
+]
+keywords = [
+  "quant",
+  "orderbook",
+  "microstructure",
+  "hft",
+  "databento",
+  "polymarket",
+  "hyperliquid",
+  "binance",
+  "hftbacktest",
+  "nautilus-trader",
+]
+dependencies = [
+  "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+parquet = [
+  "pyarrow>=15.0.0",
+  "zstandard>=0.22.0",
+]
+dev = [
+  "pytest>=8.0.0",
+  "pyarrow>=15.0.0",
+]
+
+[project.scripts]
+loblint = "loblint.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/loblint"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+  "error",
+]

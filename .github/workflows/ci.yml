@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build native C++20 CLI and run 1M-event smoke benchmark
+        run: |
+          g++ -std=c++20 -O3 -Wall -Wextra -Werror csrc/loblint_core.cpp csrc/loblint_cli.cpp -o loblint_native
+          ./loblint_native --bench 1000000
+      - name: Install Python package and run pytest under strict warnings
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -W error -v
