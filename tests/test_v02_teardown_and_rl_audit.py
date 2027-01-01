@@ -38,8 +38,8 @@ def _mk_ev(
     return arr[0]
 
 
-def test_version_v020() -> None:
-    assert __version__ == "0.2.0"
+def test_version_v021() -> None:
+    assert __version__ == "0.2.1"
 
 
 def test_oss_loblint_01_high_channel_ids_zero_aliasing() -> None:

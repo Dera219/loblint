@@ -24,7 +24,7 @@ from loblint.ingest import (
 )
 from loblint.rl_eval import RlPolicyInversionReport, evaluate_rl_phantom_fill_inversion
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "AuditResult",
