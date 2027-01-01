@@ -164,3 +164,46 @@ def test_rl_phantom_fill_policy_inversion_benchmark() -> None:
     assert rep.mean_phantom_fill_pct > 50.0
     assert rep.stale_tight_quote_rate > 0.35
     assert rep.raw_backtest_mean_ticks > rep.physical_live_mean_ticks_raw_policy
+
+
+def test_oss_loblint_05_mixed_l2_l3_level_set_purges_orders_no_dangling_ub() -> None:
+    """OSS-LOBLINT-05: L2 LEVEL_SET erasing/overwriting an L3 price level must purge L3 order slots.
+
+    Previously, LEVEL_SET(qty=0) erased the PriceLevel while leaving oid=101 in order_map_.
+    A subsequent stale CANCEL(oid=101) dereferenced ladder.end() (when ladder was empty or s_px
+    exceeded all bids) or silently deleted an unrelated live price level (e.g., bid@99).
+    """
+    evs = np.array(
+        [
+            # L3 resting bid oid=101 @ 100 and resting bid oid=102 @ 99
+            _mk_ev(ts_ev=100, ts_rx=110, oid=101, seq=1, px=100_000_000_000, qty=10, kind=LobEventKind.ADD, side=LobSide.BID),
+            _mk_ev(ts_ev=200, ts_rx=210, oid=102, seq=2, px=99_000_000_000, qty=25, kind=LobEventKind.ADD, side=LobSide.BID),
+            # L2 LEVEL_SET clears 100 -> must purge oid=101 from order_map_
+            _mk_ev(ts_ev=300, ts_rx=310, oid=0, seq=3, px=100_000_000_000, qty=0, kind=LobEventKind.LEVEL_SET, side=LobSide.BID),
+            # Stale L3 CANCEL for oid=101 -> must report LOB003_ORPHAN_ORDER and leave bid@99 untouched!
+            _mk_ev(ts_ev=400, ts_rx=410, oid=101, seq=4, px=100_000_000_000, qty=10, kind=LobEventKind.CANCEL, side=LobSide.BID),
+        ],
+        dtype=CANONICAL_EVENT_DTYPE,
+    )
+    res = verify_events(evs)
+    assert res.defect_counts.get("LOB003_ORPHAN_ORDER", 0) == 1
+    assert res.final_best_bid_nano == 99_000_000_000
+
+    # Also verify empty-ladder end() dereference guard (oid=201 added, cleared via L2, then canceled on empty book)
+    evs_empty = np.array(
+        [
+            _mk_ev(ts_ev=100, ts_rx=110, oid=201, seq=1, px=105_000_000_000, qty=10, kind=LobEventKind.ADD, side=LobSide.ASK),
+            _mk_ev(ts_ev=200, ts_rx=210, oid=0, seq=2, px=105_000_000_000, qty=0, kind=LobEventKind.LEVEL_SET, side=LobSide.ASK),
+            _mk_ev(ts_ev=300, ts_rx=310, oid=201, seq=3, px=105_000_000_000, qty=10, kind=LobEventKind.CANCEL, side=LobSide.ASK),
+        ],
+        dtype=CANONICAL_EVENT_DTYPE,
+    )
+    res_empty = verify_events(evs_empty)
+    assert res_empty.defect_counts.get("LOB003_ORPHAN_ORDER", 0) == 1
+    assert res_empty.final_best_ask_nano is None
+
+    clean_arr, post = sanitize_events(evs)
+    assert post.is_clean
+    assert post.final_best_bid_nano == 99_000_000_000
+    assert clean_arr.size == 3
+

@@ -205,16 +205,19 @@ public:
     }
 
     // L2 direct price-level setter (qty == 0 removes level).
+    // Purges any resting L3 orders at `price` so order_map_ never retains dangling price levels.
     void set_level(uint8_t side, int64_t price, uint64_t qty) {
         auto& ladder = (side == LOB_SIDE_BID) ? bids_ : asks_;
         auto it = find_level(ladder, side, price);
         if (qty == 0) {
             if (it != ladder.end() && it->price_nano == price) {
+                purge_level_orders(*it);
                 ladder.erase(it);
             }
             return;
         }
         if (it != ladder.end() && it->price_nano == price) {
+            purge_level_orders(*it);
             it->total_qty = qty;
             it->order_count = 1;
         } else {
@@ -307,6 +310,11 @@ public:
 
         auto& ladder = (s_side == LOB_SIDE_BID) ? bids_ : asks_;
         auto it = find_level(ladder, s_side, s_px);
+        if (it == ladder.end() || it->price_nano != s_px) {
+            order_map_.erase(order_id);
+            free_slot(s_idx);
+            return false;
+        }
         const bool full_remove = (cancel_qty == 0 || cancel_qty >= slot.qty_lots);
         if (full_remove) {
             uint64_t removed = slot.qty_lots;
@@ -314,7 +322,8 @@ public:
             if (it->order_count == 0) {
                 ladder.erase(it);
             } else {
-                it->total_qty -= removed;
+                __uint128_t rem128 = static_cast<__uint128_t>(removed);
+                it->total_qty = (it->total_qty > rem128) ? (it->total_qty - rem128) : 0;
             }
             order_map_.erase(order_id);
             free_slot(s_idx);
@@ -341,7 +350,8 @@ public:
             }
         } else {
             slot.qty_lots -= cancel_qty;
-            it->total_qty -= cancel_qty;
+            __uint128_t c128 = static_cast<__uint128_t>(cancel_qty);
+            it->total_qty = (it->total_qty > c128) ? (it->total_qty - c128) : 0;
         }
         return true;
     }
@@ -372,12 +382,16 @@ public:
         }
         if (slot.price_nano == new_price && slot.side == eff_side && new_qty <= slot.qty_lots) {
             uint64_t diff = slot.qty_lots - new_qty;
-            slot.qty_lots = new_qty;
             auto& ladder = (slot.side == LOB_SIDE_BID) ? bids_ : asks_;
             auto it = find_level(ladder, slot.side, slot.price_nano);
-            if (it != ladder.end() && it->price_nano == slot.price_nano) {
-                it->total_qty -= diff;
+            if (it == ladder.end() || it->price_nano != slot.price_nano) {
+                order_map_.erase(order_id);
+                free_slot(s_idx);
+                return false;
             }
+            slot.qty_lots = new_qty;
+            __uint128_t d128 = static_cast<__uint128_t>(diff);
+            it->total_qty = (it->total_qty > d128) ? (it->total_qty - d128) : 0;
             return true;
         }
         cancel_order(order_id, 0, false, dummy_haz, dummy_a, dummy_b);
@@ -414,6 +428,19 @@ private:
         free_head_ = idx;
     }
 
+    void purge_level_orders(PriceLevel& lvl) noexcept {
+        uint32_t cur = lvl.head_slot;
+        while (cur != kNullSlot) {
+            uint32_t nxt = slots_[cur].next_slot;
+            order_map_.erase(slots_[cur].order_id);
+            free_slot(cur);
+            cur = nxt;
+        }
+        lvl.head_slot = kNullSlot;
+        lvl.tail_slot = kNullSlot;
+        lvl.order_count = 0;
+    }
+
     void unlink_slot(PriceLevel& lvl, uint32_t idx) noexcept {
         OrderSlot& s = slots_[idx];
         if (s.prev_slot != kNullSlot) {
@@ -426,7 +453,9 @@ private:
         } else {
             lvl.tail_slot = s.prev_slot;
         }
-        lvl.order_count -= 1;
+        if (lvl.order_count > 0) {
+            lvl.order_count -= 1;
+        }
     }
 
     static std::vector<PriceLevel>::iterator find_level(
