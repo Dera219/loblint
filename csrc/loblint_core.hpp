@@ -52,6 +52,7 @@ enum LobDefectCode : uint16_t {
     LOB010_COMPLEMENT_ARB_VIOLATION = 10,
     LOB011_HEARTBEAT_FREEZE = 11,
     LOB012_UNANCHORED_DELTA = 12,
+    LOB013_TRANSIENT_CROSS_CANCEL = 13,
 };
 
 struct alignas(64) CanonicalEvent {
@@ -98,7 +99,7 @@ struct LobFinding {
 struct LobAuditSummary {
     uint64_t events_processed;
     uint64_t packets_committed;
-    uint64_t defect_counts[13];
+    uint64_t defect_counts[14];
     uint64_t total_defects;
     uint64_t clean_passive_fills;
     uint64_t corrupted_passive_fills;

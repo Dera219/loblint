@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "loblint"
-version = "0.1.0"
-description = "Zero-allocation C++20 + Python L2/L3 orderbook feed verifier, phantom-fill estimator, and gap-fenced Parquet/hftbacktest sanitizer for Databento DBN, Polymarket CLOB, Hyperliquid, and Binance tapes."
+version = "0.2.0"
+description = "Zero-allocation C++20 + Python L2/L3 orderbook feed verifier, phantom-fill & RL policy-inversion estimator, and gap-fenced Parquet/hftbacktest sanitizer for Databento DBN, Polymarket CLOB, Hyperliquid, and Binance tapes."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

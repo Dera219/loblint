@@ -319,3 +319,53 @@ def test_dbn_polymarket_hyperliquid_binance_parsers_and_cli(tmp_path: Path) -> N
     bn_evs = parse_binance_ws_jsonl(bn_lines)
     assert "LOB001_SEQ_GAP" in verify_events(bn_evs).defect_counts
     assert cli_main(["sanitize", str(bn_file), "-o", str(bn_out), "--json"]) == 0
+
+
+def test_channel_65536_dbn_undef_ts_paired_leg_phase_and_invalid_side() -> None:
+    """Regression suite for 16-bit channel tracking, DBN UNDEF_TIMESTAMP, per-leg snapshot anchors, and invalid side."""
+    # 1. Channels 310 and 374 collide mod 64 (310 & 63 == 374 & 63 == 54) -> must NOT alias
+    evs_ch = np.array(
+        [
+            _mk_ev(ts_ev=1000, ts_rx=1000, oid=1, seq=100, ch=310, kind=LobEventKind.LEVEL_SET, side=LobSide.BID, flags=int(LobFlags.F_SNAPSHOT | LobFlags.F_LAST)),
+            _mk_ev(ts_ev=1001, ts_rx=1001, oid=2, seq=500, px=101_000_000_000, ch=374, kind=LobEventKind.LEVEL_SET, side=LobSide.ASK, flags=int(LobFlags.F_LAST)),
+            _mk_ev(ts_ev=1002, ts_rx=1002, oid=1, seq=101, qty=12, ch=310, kind=LobEventKind.LEVEL_SET, side=LobSide.BID, flags=int(LobFlags.F_LAST)),
+        ],
+        dtype=CANONICAL_EVENT_DTYPE,
+    )
+    r_ch = verify_events(evs_ch, LobAuditConfig(require_snapshot_anchor=True, book_mode_l2=True))
+    assert r_ch.is_clean, f"16-bit channel tracking aliased: {r_ch.defect_counts}"
+
+    # 2. DBN UNDEF_TIMESTAMP (UINT64_MAX) on ts_recv_ns must not wrap unsigned addition or fire LOB006
+    u64_max = (1 << 64) - 1
+    evs_ts = np.array(
+        [
+            _mk_ev(ts_ev=1_700_000_000_000_000_000, ts_rx=u64_max, oid=1, seq=1, ch=1),
+            _mk_ev(ts_ev=1_700_000_000_000_001_000, ts_rx=1_700_000_000_000_002_000, oid=2, seq=2, px=101_000_000_000, side=LobSide.ASK, ch=1),
+        ],
+        dtype=CANONICAL_EVENT_DTYPE,
+    )
+    r_ts = verify_events(evs_ts, LobAuditConfig(max_clock_skew_ns=1_000_000))
+    assert r_ts.is_clean, f"UNDEF_TIMESTAMP wrapped LOB006: {r_ts.defect_counts}"
+
+    # 3. Paired YES/NO leg phase isolation: NO snapshot must not unlock unanchored YES delta
+    evs_pair = np.array(
+        [
+            _mk_ev(ts_ev=1000, ts_rx=1000, seq=1, px=400_000_000, qty=50, inst=2, ch=1, kind=LobEventKind.LEVEL_SET, side=LobSide.BID, flags=int(LobFlags.F_SNAPSHOT | LobFlags.F_LAST)),
+            _mk_ev(ts_ev=1001, ts_rx=1001, seq=2, px=550_000_000, qty=50, inst=1, ch=0, kind=LobEventKind.LEVEL_SET, side=LobSide.BID, flags=int(LobFlags.F_LAST)),
+        ],
+        dtype=CANONICAL_EVENT_DTYPE,
+    )
+    r_pair = verify_events(
+        evs_pair,
+        LobAuditConfig(primary_instrument_id=1, complement_instrument_id=2, require_snapshot_anchor=True, book_mode_l2=True),
+    )
+    assert r_pair.defect_counts.get("LOB012_UNANCHORED_DELTA", 0) == 1
+
+    # 4. Invalid side=LobSide.NONE on LEVEL_SET must emit LOB007 and refuse to mutate asks_
+    evs_side = np.array(
+        [_mk_ev(ts_ev=1000, ts_rx=1000, oid=99, seq=1, px=123_000_000_000, kind=LobEventKind.LEVEL_SET, side=LobSide.NONE)],
+        dtype=CANONICAL_EVENT_DTYPE,
+    )
+    r_side = verify_events(evs_side, LobAuditConfig(book_mode_l2=True))
+    assert r_side.defect_counts.get("LOB007_GRID_OR_OVERFLOW", 0) == 1
+    assert r_side.final_best_ask_nano != 123_000_000_000

@@ -22,8 +22,9 @@ from loblint.ingest import (
     parse_hyperliquid_ws_jsonl,
     parse_polymarket_ws_jsonl,
 )
+from loblint.rl_eval import RlPolicyInversionReport, evaluate_rl_phantom_fill_inversion
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AuditResult",
@@ -35,8 +36,10 @@ __all__ = [
     "LobFlags",
     "LobSide",
     "LobStatus",
+    "RlPolicyInversionReport",
     "__version__",
     "decode_dbn_mbo_bytes",
+    "evaluate_rl_phantom_fill_inversion",
     "export_hftbacktest_npz",
     "export_parquet",
     "load_tape",

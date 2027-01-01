@@ -65,6 +65,7 @@ DEFECT_NAMES: dict[int, str] = {
     10: "LOB010_COMPLEMENT_ARB_VIOLATION",
     11: "LOB011_HEARTBEAT_FREEZE",
     12: "LOB012_UNANCHORED_DELTA",
+    13: "LOB013_TRANSIENT_CROSS_CANCEL",
 }
 
 # Exact 64-byte cache-line NumPy structured dtype matching `struct alignas(64) CanonicalEvent`
@@ -135,7 +136,7 @@ class _CLobAuditSummary(ctypes.Structure):
     _fields_ = [
         ("events_processed", ctypes.c_uint64),
         ("packets_committed", ctypes.c_uint64),
-        ("defect_counts", ctypes.c_uint64 * 13),
+        ("defect_counts", ctypes.c_uint64 * 14),
         ("total_defects", ctypes.c_uint64),
         ("clean_passive_fills", ctypes.c_uint64),
         ("corrupted_passive_fills", ctypes.c_uint64),

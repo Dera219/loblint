@@ -12,7 +12,9 @@ namespace {
 constexpr int64_t kUndefBid = std::numeric_limits<int64_t>::min();
 constexpr int64_t kUndefAsk = std::numeric_limits<int64_t>::max();
 constexpr int64_t kDbnUndefPrice = std::numeric_limits<int64_t>::max();
+constexpr uint64_t kDbnUndefTimestamp = std::numeric_limits<uint64_t>::max();
 constexpr uint32_t kNullSlot = 0xFFFFFFFFU;
+constexpr size_t kNumChannels = 65536ULL;
 
 enum class BookPhase : uint8_t {
     Unanchored = 0,
@@ -31,7 +33,18 @@ struct OrderSlot {
     uint32_t next_slot;
     uint8_t side;
     uint8_t active;
+    uint8_t crossed_on_add;
 };
+
+inline bool is_valid_book_side(uint8_t side) noexcept {
+    return side == LOB_SIDE_BID || side == LOB_SIDE_ASK;
+}
+
+inline bool is_valid_recv_timestamp(uint64_t ts_recv_ns, uint8_t flags) noexcept {
+    return ts_recv_ns > 0
+        && ts_recv_ns != kDbnUndefTimestamp
+        && (flags & LOB_F_BAD_TS_RECV) == 0;
+}
 
 // Open-addressed power-of-2 hash table with Fibonacci hashing and backward-shift deletion.
 // Performs zero heap allocations in steady state.
@@ -210,10 +223,31 @@ public:
     }
 
     // L3 MBO operations. Returns false if invariant fails.
-    bool add_order(uint64_t order_id, uint8_t side, int64_t price, uint64_t qty, bool& out_overflow) {
+    bool add_order(
+        uint64_t order_id,
+        uint8_t side,
+        int64_t price,
+        uint64_t qty,
+        bool check_cross_on_add,
+        bool& out_overflow
+    ) {
         out_overflow = false;
         if (order_map_.find(order_id) != kNullSlot) {
             return false;  // Duplicate order_id (LOB004)
+        }
+        bool crossed_opp = false;
+        if (check_cross_on_add) {
+            if (side == LOB_SIDE_BID) {
+                int64_t ba = best_ask();
+                if (ba != kUndefAsk && price >= ba) {
+                    crossed_opp = true;
+                }
+            } else if (side == LOB_SIDE_ASK) {
+                int64_t bb = best_bid();
+                if (bb != kUndefBid && price <= bb) {
+                    crossed_opp = true;
+                }
+            }
         }
         uint32_t s_idx = alloc_slot();
         if (!order_map_.insert(order_id, s_idx)) {
@@ -227,7 +261,16 @@ public:
         }
 
         OrderSlot& slot = slots_[s_idx];
-        slot = OrderSlot{order_id, price, qty, it->tail_slot, kNullSlot, side, 1};
+        slot = OrderSlot{
+            order_id,
+            price,
+            qty,
+            it->tail_slot,
+            kNullSlot,
+            side,
+            1,
+            static_cast<uint8_t>(crossed_opp ? 1 : 0),
+        };
         if (it->tail_slot != kNullSlot) {
             slots_[it->tail_slot].next_slot = s_idx;
         } else {
@@ -242,15 +285,30 @@ public:
         return true;
     }
 
-    bool cancel_order(uint64_t order_id, uint64_t cancel_qty) {
+    bool cancel_order(
+        uint64_t order_id,
+        uint64_t cancel_qty,
+        bool is_explicit_cancel,
+        bool& out_transient_cross_hazard,
+        int64_t& out_cross_px,
+        int64_t& out_opp_bbo
+    ) {
+        out_transient_cross_hazard = false;
+        out_cross_px = 0;
+        out_opp_bbo = 0;
         uint32_t s_idx = order_map_.find(order_id);
         if (s_idx == kNullSlot) {
             return false;  // Orphan cancel (LOB003)
         }
         OrderSlot& slot = slots_[s_idx];
-        auto& ladder = (slot.side == LOB_SIDE_BID) ? bids_ : asks_;
-        auto it = find_level(ladder, slot.side, slot.price_nano);
-        if (cancel_qty == 0 || cancel_qty >= slot.qty_lots) {
+        const uint8_t s_side = slot.side;
+        const int64_t s_px = slot.price_nano;
+        const bool was_crossed_add = (slot.crossed_on_add != 0);
+
+        auto& ladder = (s_side == LOB_SIDE_BID) ? bids_ : asks_;
+        auto it = find_level(ladder, s_side, s_px);
+        const bool full_remove = (cancel_qty == 0 || cancel_qty >= slot.qty_lots);
+        if (full_remove) {
             uint64_t removed = slot.qty_lots;
             unlink_slot(*it, s_idx);
             if (it->order_count == 0) {
@@ -260,6 +318,27 @@ public:
             }
             order_map_.erase(order_id);
             free_slot(s_idx);
+
+            // Detect hftbacktest#345 hidden-opposite-level hazard:
+            // An ADD that crossed the resting opposite BBO is explicitly CANCELed (not FILLED)
+            // while opposite depth still rests at or across `s_px`.
+            if (is_explicit_cancel && was_crossed_add) {
+                if (s_side == LOB_SIDE_BID) {
+                    int64_t ba = best_ask();
+                    if (ba != kUndefAsk && s_px >= ba) {
+                        out_transient_cross_hazard = true;
+                        out_cross_px = s_px;
+                        out_opp_bbo = ba;
+                    }
+                } else if (s_side == LOB_SIDE_ASK) {
+                    int64_t bb = best_bid();
+                    if (bb != kUndefBid && s_px <= bb) {
+                        out_transient_cross_hazard = true;
+                        out_cross_px = s_px;
+                        out_opp_bbo = bb;
+                    }
+                }
+            }
         } else {
             slot.qty_lots -= cancel_qty;
             it->total_qty -= cancel_qty;
@@ -267,7 +346,14 @@ public:
         return true;
     }
 
-    bool modify_order(uint64_t order_id, uint8_t side, int64_t new_price, uint64_t new_qty, bool& out_overflow) {
+    bool modify_order(
+        uint64_t order_id,
+        uint8_t side,
+        int64_t new_price,
+        uint64_t new_qty,
+        bool check_cross_on_add,
+        bool& out_overflow
+    ) {
         out_overflow = false;
         uint32_t s_idx = order_map_.find(order_id);
         if (s_idx == kNullSlot) {
@@ -275,11 +361,16 @@ public:
         }
         OrderSlot& slot = slots_[s_idx];
         uint8_t eff_side = (side == LOB_SIDE_NONE) ? slot.side : side;
+        if (!is_valid_book_side(eff_side)) {
+            return false;
+        }
+        bool dummy_haz = false;
+        int64_t dummy_a = 0;
+        int64_t dummy_b = 0;
         if (new_qty == 0) {
-            return cancel_order(order_id, slot.qty_lots);
+            return cancel_order(order_id, slot.qty_lots, false, dummy_haz, dummy_a, dummy_b);
         }
         if (slot.price_nano == new_price && slot.side == eff_side && new_qty <= slot.qty_lots) {
-            // Size reduction in-place preserves queue priority
             uint64_t diff = slot.qty_lots - new_qty;
             slot.qty_lots = new_qty;
             auto& ladder = (slot.side == LOB_SIDE_BID) ? bids_ : asks_;
@@ -289,9 +380,8 @@ public:
             }
             return true;
         }
-        // Price change or size increase loses priority: cancel + add at tail
-        cancel_order(order_id, 0);
-        return add_order(order_id, eff_side, new_price, new_qty, out_overflow);
+        cancel_order(order_id, 0, false, dummy_haz, dummy_a, dummy_b);
+        return add_order(order_id, eff_side, new_price, new_qty, check_cross_on_add, out_overflow);
     }
 
     uint64_t level_qty(uint8_t side, int64_t price) const noexcept {
@@ -319,6 +409,7 @@ private:
 
     void free_slot(uint32_t idx) noexcept {
         slots_[idx].active = 0;
+        slots_[idx].crossed_on_add = 0;
         slots_[idx].next_slot = free_head_;
         free_head_ = idx;
     }
@@ -420,7 +511,6 @@ public:
         int64_t bb = book.best_bid();
         int64_t ba = book.best_ask();
 
-        // Advance markout horizons (20 packet commits forward)
         if (bb != kUndefBid && ba != kUndefAsk && bb < ba) {
             double mid = 0.5 * (static_cast<double>(bb) + static_cast<double>(ba));
             size_t write_idx = 0;
@@ -445,7 +535,6 @@ public:
             pending_.resize(write_idx);
         }
 
-        // Pessimistic tail-cancel adjustment or re-peg passive 1-lot shadow quotes at BBO
         if (bb == kUndefBid) {
             quote_bid_ = kUndefBid;
         } else if (quote_bid_ != bb) {
@@ -556,7 +645,7 @@ int loblint_verify_buffer(
 
     auto record_defect = [&](LobDefectCode code, size_t idx, const CanonicalEvent& ev, int64_t pa = 0, int64_t pb = 0) {
         uint16_t c = static_cast<uint16_t>(code);
-        if (c <= 12) {
+        if (c <= 13) {
             out_summary->defect_counts[c] += 1;
         }
         out_summary->total_defects += 1;
@@ -578,10 +667,14 @@ int loblint_verify_buffer(
     SingleInstrumentBook comp_book(4096);
     ShadowPassiveMaker shadow_mm;
 
-    BookPhase phase = cfg.require_snapshot_anchor ? BookPhase::Unanchored : BookPhase::Continuous;
-    bool in_snapshot_burst = false;
-    uint64_t last_seq_by_chan[64] = {0};
-    uint64_t last_recv_by_chan[64] = {0};
+    const BookPhase init_phase = cfg.require_snapshot_anchor ? BookPhase::Unanchored : BookPhase::Continuous;
+    BookPhase leg_phase[2] = {init_phase, init_phase};
+    bool leg_in_snapshot[2] = {false, false};
+    size_t leg_last_snap_idx[2] = {0, 0};
+
+    // Direct 65,536-slot tables per uint16_t channel_id eliminate 6-bit channel_id & 63U aliasing (OSS-LOBLINT-01)
+    std::vector<uint64_t> last_seq_by_chan(kNumChannels, 0ULL);
+    std::vector<uint64_t> last_recv_by_chan(kNumChannels, 0ULL);
     uint64_t global_last_recv_ns = 0;
     uint32_t expected_primary = cfg.primary_instrument_id;
 
@@ -589,7 +682,6 @@ int loblint_verify_buffer(
         const CanonicalEvent& ev = events[i];
         out_summary->events_processed += 1;
 
-        // Establish primary instrument on first message if unspecified
         if (expected_primary == 0 && ev.instrument_id != 0) {
             expected_primary = ev.instrument_id;
         }
@@ -602,22 +694,28 @@ int loblint_verify_buffer(
             continue;
         }
 
+        const size_t leg = is_comp_leg ? 1ULL : 0ULL;
         SingleInstrumentBook& book = is_comp_leg ? comp_book : primary_book;
-        const uint16_t ch = static_cast<uint16_t>(ev.channel_id & 63U);
+        BookPhase& phase = leg_phase[leg];
+        bool& in_snapshot_burst = leg_in_snapshot[leg];
+        const size_t ch = static_cast<size_t>(ev.channel_id);
+        const bool has_valid_rx = is_valid_recv_timestamp(ev.ts_recv_ns, ev.flags);
 
         // LOB011: Heartbeat freeze check during Continuous phase
-        if (cfg.max_heartbeat_gap_ns > 0 && phase == BookPhase::Continuous && global_last_recv_ns > 0 && ev.ts_recv_ns > global_last_recv_ns) {
-            if (ev.ts_recv_ns - global_last_recv_ns > cfg.max_heartbeat_gap_ns) {
-                record_defect(LOB011_HEARTBEAT_FREEZE, i, ev, static_cast<int64_t>(ev.ts_recv_ns - global_last_recv_ns), 0);
+        if (has_valid_rx) {
+            if (cfg.max_heartbeat_gap_ns > 0 && phase == BookPhase::Continuous && global_last_recv_ns > 0 && ev.ts_recv_ns > global_last_recv_ns) {
+                if (ev.ts_recv_ns - global_last_recv_ns > cfg.max_heartbeat_gap_ns) {
+                    record_defect(LOB011_HEARTBEAT_FREEZE, i, ev, static_cast<int64_t>(ev.ts_recv_ns - global_last_recv_ns), 0);
+                }
             }
-        }
-        if (ev.ts_recv_ns > global_last_recv_ns) {
-            global_last_recv_ns = ev.ts_recv_ns;
-        }
+            if (ev.ts_recv_ns > global_last_recv_ns) {
+                global_last_recv_ns = ev.ts_recv_ns;
+            }
 
-        // LOB006: Causal timestamp inversion (ts_event > ts_recv + skew) or per-channel non-monotonic ts_recv
-        if (ev.ts_recv_ns > 0) {
-            if (ev.ts_event_ns > ev.ts_recv_ns + cfg.max_clock_skew_ns) {
+            // LOB006: Overflow-safe causal timestamp inversion & DBN UNDEF_TIMESTAMP guard (OSS-LOBLINT-02)
+            if (ev.ts_event_ns != kDbnUndefTimestamp
+                && ev.ts_event_ns > ev.ts_recv_ns
+                && (ev.ts_event_ns - ev.ts_recv_ns) > cfg.max_clock_skew_ns) {
                 record_defect(LOB006_TIMESTAMP_INVERSION, i, ev, static_cast<int64_t>(ev.ts_event_ns), static_cast<int64_t>(ev.ts_recv_ns));
             }
             if (last_recv_by_chan[ch] > 0 && ev.ts_recv_ns < last_recv_by_chan[ch]) {
@@ -629,7 +727,6 @@ int loblint_verify_buffer(
         // LOB001: Monotonic sequence gap check (seq > 0)
         if (ev.seq > 0 && ev.kind != LOB_KIND_GAP_RESET) {
             if (last_seq_by_chan[ch] > 0 && ev.seq != last_seq_by_chan[ch] + 1) {
-                // Snapshot anchors are allowed to jump sequence forward to a new snapshot base
                 if ((ev.flags & LOB_F_SNAPSHOT) == 0 || in_snapshot_burst) {
                     record_defect(LOB001_SEQ_GAP, i, ev, static_cast<int64_t>(last_seq_by_chan[ch]), static_cast<int64_t>(ev.seq));
                     phase = BookPhase::GapDegraded;
@@ -640,12 +737,17 @@ int loblint_verify_buffer(
 
         // Status regime transitions
         if (ev.kind == LOB_KIND_STATUS) {
+            BookPhase next_p = BookPhase::Continuous;
             if (ev.status_code == LOB_STATUS_AUCTION || ev.status_code == LOB_STATUS_PRE_OPEN) {
-                phase = BookPhase::Auction;
+                next_p = BookPhase::Auction;
             } else if (ev.status_code == LOB_STATUS_HALTED) {
-                phase = BookPhase::Halted;
+                next_p = BookPhase::Halted;
+            }
+            if (ev.instrument_id == 0) {
+                leg_phase[0] = next_p;
+                leg_phase[1] = next_p;
             } else {
-                phase = BookPhase::Continuous;
+                phase = next_p;
             }
             continue;
         }
@@ -660,7 +762,7 @@ int loblint_verify_buffer(
         const bool is_snap = (ev.flags & LOB_F_SNAPSHOT) != 0;
         const bool is_last = (ev.flags & LOB_F_LAST) != 0;
 
-        // LOB005: Torn snapshot burst interrupted by non-snapshot event before F_LAST
+        // LOB005: Torn snapshot burst interrupted by non-snapshot event on the SAME leg before F_LAST
         if (in_snapshot_burst && !is_snap) {
             record_defect(LOB005_TORN_SNAPSHOT, i, ev, 0, 0);
             in_snapshot_burst = false;
@@ -669,16 +771,19 @@ int loblint_verify_buffer(
 
         if (is_snap && !in_snapshot_burst) {
             in_snapshot_burst = true;
+            leg_last_snap_idx[leg] = i;
             book.clear();
             phase = BookPhase::SnapshotSyncing;
+        } else if (is_snap) {
+            leg_last_snap_idx[leg] = i;
         }
 
-        // LOB012: Unanchored delta applied before snapshot
+        // LOB012: Per-leg unanchored delta check (OSS-LOBLINT-03)
         if (!is_snap && ev.kind != LOB_KIND_CLEAR && (phase == BookPhase::Unanchored || (cfg.require_snapshot_anchor && phase == BookPhase::GapDegraded))) {
             record_defect(LOB012_UNANCHORED_DELTA, i, ev, 0, 0);
         }
 
-        // LOB007: Tick-size alignment and zero-quantity checks
+        // LOB007: Tick-size alignment, zero-quantity, and valid side checks (OSS-LOBLINT-04)
         if (ev.kind != LOB_KIND_CLEAR && ev.price_nano != kDbnUndefPrice) {
             if (cfg.tick_size_nano > 0 && (ev.price_nano % cfg.tick_size_nano) != 0) {
                 record_defect(LOB007_GRID_OR_OVERFLOW, i, ev, ev.price_nano, cfg.tick_size_nano);
@@ -688,37 +793,62 @@ int loblint_verify_buffer(
             record_defect(LOB007_GRID_OR_OVERFLOW, i, ev, 0, 0);
         }
 
-        const bool corrupted_window = (phase == BookPhase::Unanchored || phase == BookPhase::GapDegraded)
-            || (phase == BookPhase::Continuous && primary_book.best_bid() != kUndefBid && primary_book.best_ask() != kUndefAsk && primary_book.best_bid() >= primary_book.best_ask());
+        bool valid_side_for_mutation = true;
+        if (ev.kind == LOB_KIND_LEVEL_SET || ev.kind == LOB_KIND_ADD) {
+            if (!is_valid_book_side(ev.side)) {
+                record_defect(LOB007_GRID_OR_OVERFLOW, i, ev, static_cast<int64_t>(ev.side), 0);
+                valid_side_for_mutation = false;
+            }
+        } else if (ev.kind == LOB_KIND_MODIFY && ev.side != LOB_SIDE_NONE && !is_valid_book_side(ev.side)) {
+            record_defect(LOB007_GRID_OR_OVERFLOW, i, ev, static_cast<int64_t>(ev.side), 0);
+            valid_side_for_mutation = false;
+        }
+
+        const bool corrupted_window = (leg_phase[0] == BookPhase::Unanchored || leg_phase[0] == BookPhase::GapDegraded)
+            || (leg_phase[0] == BookPhase::Continuous && primary_book.best_bid() != kUndefBid && primary_book.best_ask() != kUndefAsk && primary_book.best_bid() >= primary_book.best_ask());
 
         // Apply book mutation
         if (ev.kind == LOB_KIND_CLEAR) {
             book.clear();
         } else if (ev.kind == LOB_KIND_LEVEL_SET) {
-            book.set_level(ev.side, ev.price_nano, ev.qty_lots);
-        } else if (ev.kind == LOB_KIND_ADD) {
-            bool ovf = false;
-            if (!book.add_order(ev.order_id, ev.side, ev.price_nano, ev.qty_lots, ovf)) {
-                record_defect(LOB004_DUPLICATE_OR_GHOST_ORDER, i, ev, static_cast<int64_t>(ev.order_id), 0);
+            if (valid_side_for_mutation) {
+                book.set_level(ev.side, ev.price_nano, ev.qty_lots);
             }
-            if (ovf) {
-                record_defect(LOB007_GRID_OR_OVERFLOW, i, ev, ev.price_nano, 0);
+        } else if (ev.kind == LOB_KIND_ADD) {
+            if (valid_side_for_mutation) {
+                bool ovf = false;
+                const bool track_cross = (phase == BookPhase::Continuous && !is_snap);
+                if (!book.add_order(ev.order_id, ev.side, ev.price_nano, ev.qty_lots, track_cross, ovf)) {
+                    record_defect(LOB004_DUPLICATE_OR_GHOST_ORDER, i, ev, static_cast<int64_t>(ev.order_id), 0);
+                }
+                if (ovf) {
+                    record_defect(LOB007_GRID_OR_OVERFLOW, i, ev, ev.price_nano, 0);
+                }
             }
         } else if (ev.kind == LOB_KIND_CANCEL || ev.kind == LOB_KIND_FILL) {
-            if (!book.cancel_order(ev.order_id, ev.qty_lots)) {
+            bool cross_haz = false;
+            int64_t haz_px = 0;
+            int64_t haz_opp = 0;
+            const bool is_explicit_cancel = (ev.kind == LOB_KIND_CANCEL && phase == BookPhase::Continuous);
+            if (!book.cancel_order(ev.order_id, ev.qty_lots, is_explicit_cancel, cross_haz, haz_px, haz_opp)) {
                 if (phase != BookPhase::Unanchored) {
                     record_defect(LOB003_ORPHAN_ORDER, i, ev, static_cast<int64_t>(ev.order_id), 0);
                 }
+            } else if (cross_haz) {
+                record_defect(LOB013_TRANSIENT_CROSS_CANCEL, i, ev, haz_px, haz_opp);
             }
         } else if (ev.kind == LOB_KIND_MODIFY) {
-            bool ovf = false;
-            if (!book.modify_order(ev.order_id, ev.side, ev.price_nano, ev.qty_lots, ovf)) {
-                if (phase != BookPhase::Unanchored) {
-                    record_defect(LOB003_ORPHAN_ORDER, i, ev, static_cast<int64_t>(ev.order_id), 0);
+            if (valid_side_for_mutation) {
+                bool ovf = false;
+                const bool track_cross = (phase == BookPhase::Continuous && !is_snap);
+                if (!book.modify_order(ev.order_id, ev.side, ev.price_nano, ev.qty_lots, track_cross, ovf)) {
+                    if (phase != BookPhase::Unanchored) {
+                        record_defect(LOB003_ORPHAN_ORDER, i, ev, static_cast<int64_t>(ev.order_id), 0);
+                    }
                 }
-            }
-            if (ovf) {
-                record_defect(LOB007_GRID_OR_OVERFLOW, i, ev, ev.price_nano, 0);
+                if (ovf) {
+                    record_defect(LOB007_GRID_OR_OVERFLOW, i, ev, ev.price_nano, 0);
+                }
             }
         } else if (ev.kind == LOB_KIND_TRADE) {
             if (is_primary_leg) {
@@ -750,7 +880,9 @@ int loblint_verify_buffer(
                 if (bb != kUndefBid && ba != kUndefAsk && bb >= ba) {
                     record_defect(LOB002_CROSSED_BOOK, i, ev, bb, ba);
                 }
-                if (cfg.complement_instrument_id != 0) {
+                if (cfg.complement_instrument_id != 0
+                    && leg_phase[0] == BookPhase::Continuous
+                    && leg_phase[1] == BookPhase::Continuous) {
                     int64_t bb_yes = primary_book.best_bid();
                     int64_t bb_no = comp_book.best_bid();
                     int64_t max_sum = (cfg.complement_sum_max_nano > 0) ? cfg.complement_sum_max_nano : 1000000000LL;
@@ -765,9 +897,13 @@ int loblint_verify_buffer(
         }
     }
 
-    // Trailing unfinished snapshot check
-    if (in_snapshot_burst && n_events > 0) {
-        record_defect(LOB005_TORN_SNAPSHOT, n_events - 1, events[n_events - 1], 0, 0);
+    if (n_events > 0) {
+        for (size_t l = 0; l < 2; ++l) {
+            if (leg_in_snapshot[l]) {
+                size_t sidx = leg_last_snap_idx[l];
+                record_defect(LOB005_TORN_SNAPSHOT, sidx, events[sidx], 0, 0);
+            }
+        }
     }
 
     out_summary->clean_passive_fills = shadow_mm.clean_fills();
@@ -813,21 +949,30 @@ int loblint_sanitize_buffer(
 
     SingleInstrumentBook primary_book(32768);
     SingleInstrumentBook comp_book(4096);
-    BookPhase phase = cfg.require_snapshot_anchor ? BookPhase::Unanchored : BookPhase::Continuous;
+    const BookPhase init_phase = cfg.require_snapshot_anchor ? BookPhase::Unanchored : BookPhase::Continuous;
+    BookPhase leg_phase[2] = {init_phase, init_phase};
+    bool leg_in_snap[2] = {false, false};
+    std::vector<CanonicalEvent> leg_snap_staging[2];
+    leg_snap_staging[0].reserve(256);
+    leg_snap_staging[1].reserve(256);
 
-    uint64_t last_seq_by_chan[64] = {0};
-    uint64_t last_recv_by_chan[64] = {0};
+    std::vector<uint64_t> last_seq_by_chan(kNumChannels, 0ULL);
+    std::vector<uint64_t> last_recv_by_chan(kNumChannels, 0ULL);
     uint32_t expected_primary = cfg.primary_instrument_id;
 
-    std::vector<CanonicalEvent> snap_staging;
-    snap_staging.reserve(256);
-    bool in_snap = false;
+    // Track output index of crossing ADD orders so unexecuted crossing ADD+CANCEL pairs
+    // (LOB013 / hftbacktest#345) can be neutralized before export!
+    FlatOrderTable cross_add_out_idx(1024);
 
     size_t written = 0;
-    auto push_out = [&](const CanonicalEvent& e) {
+    std::vector<uint8_t> keep_mask(max_out_events, 1U);
+    auto push_out = [&](const CanonicalEvent& e) -> size_t {
         if (written < max_out_events) {
-            out_events[written++] = e;
+            keep_mask[written] = 1U;
+            out_events[written] = e;
+            return written++;
         }
+        return kNullSlot;
     };
 
     for (size_t i = 0; i < n_events; ++i) {
@@ -839,19 +984,24 @@ int loblint_sanitize_buffer(
         const bool is_comp_leg = (cfg.complement_instrument_id != 0 && ev.instrument_id == cfg.complement_instrument_id);
         const bool is_primary_leg = (expected_primary == 0 || ev.instrument_id == expected_primary);
         if (!is_primary_leg && !is_comp_leg) {
-            continue;  // Drop LOB009 cross-instrument leak
+            continue;
         }
 
+        const size_t leg = is_comp_leg ? 1ULL : 0ULL;
         SingleInstrumentBook& book = is_comp_leg ? comp_book : primary_book;
-        const uint16_t ch = static_cast<uint16_t>(ev.channel_id & 63U);
+        BookPhase& phase = leg_phase[leg];
+        bool& in_snap = leg_in_snap[leg];
+        auto& snap_staging = leg_snap_staging[leg];
+        const size_t ch = static_cast<size_t>(ev.channel_id);
 
-        // Clamp monotonic receive timestamp and event skew so causal timestamps hold
-        if (ev.ts_recv_ns > 0) {
+        if (is_valid_recv_timestamp(ev.ts_recv_ns, ev.flags)) {
             if (ev.ts_recv_ns < last_recv_by_chan[ch]) {
                 ev.ts_recv_ns = last_recv_by_chan[ch];
             }
             last_recv_by_chan[ch] = ev.ts_recv_ns;
-            if (ev.ts_event_ns > ev.ts_recv_ns + cfg.max_clock_skew_ns) {
+            if (ev.ts_event_ns != kDbnUndefTimestamp
+                && ev.ts_event_ns > ev.ts_recv_ns
+                && (ev.ts_event_ns - ev.ts_recv_ns) > cfg.max_clock_skew_ns) {
                 ev.ts_event_ns = ev.ts_recv_ns;
             }
         }
@@ -859,7 +1009,6 @@ int loblint_sanitize_buffer(
         const bool is_snap = (ev.flags & LOB_F_SNAPSHOT) != 0;
         const bool is_last = (ev.flags & LOB_F_LAST) != 0;
 
-        // Abort incomplete torn snapshot burst before applying subsequent messages
         if (in_snap && !is_snap) {
             snap_staging.clear();
             in_snap = false;
@@ -867,7 +1016,6 @@ int loblint_sanitize_buffer(
             phase = cfg.require_snapshot_anchor ? BookPhase::Unanchored : BookPhase::Continuous;
         }
 
-        // Detect sequence gap -> fence with explicit CLEAR + GAP_RESET barrier
         if (ev.seq > 0 && ev.kind != LOB_KIND_GAP_RESET) {
             if (last_seq_by_chan[ch] > 0 && ev.seq != last_seq_by_chan[ch] + 1 && (!is_snap || in_snap)) {
                 if (in_snap) {
@@ -875,6 +1023,7 @@ int loblint_sanitize_buffer(
                     in_snap = false;
                 }
                 book.clear();
+                cross_add_out_idx.clear();
                 CanonicalEvent clr{};
                 clr.ts_event_ns = ev.ts_event_ns;
                 clr.ts_recv_ns = ev.ts_recv_ns;
@@ -898,18 +1047,31 @@ int loblint_sanitize_buffer(
         }
 
         if (ev.kind == LOB_KIND_STATUS) {
+            BookPhase next_p = BookPhase::Continuous;
             if (ev.status_code == LOB_STATUS_AUCTION || ev.status_code == LOB_STATUS_PRE_OPEN) {
-                phase = BookPhase::Auction;
+                next_p = BookPhase::Auction;
             } else if (ev.status_code == LOB_STATUS_HALTED) {
-                phase = BookPhase::Halted;
+                next_p = BookPhase::Halted;
+            }
+            if (ev.instrument_id == 0) {
+                leg_phase[0] = next_p;
+                leg_phase[1] = next_p;
             } else {
-                phase = BookPhase::Continuous;
+                phase = next_p;
             }
             push_out(ev);
             continue;
         }
 
-        // Buffer snapshot bursts until F_LAST arrives so torn snapshots never leak
+        if (ev.kind == LOB_KIND_GAP_RESET) {
+            last_seq_by_chan[ch] = 0;
+            in_snap = false;
+            snap_staging.clear();
+            phase = cfg.require_snapshot_anchor ? BookPhase::Unanchored : BookPhase::Continuous;
+            push_out(ev);
+            continue;
+        }
+
         if (is_snap) {
             if (!in_snap) {
                 in_snap = true;
@@ -919,65 +1081,102 @@ int loblint_sanitize_buffer(
             if (cfg.tick_size_nano > 0 && ev.price_nano != kDbnUndefPrice && (ev.price_nano % cfg.tick_size_nano) != 0) {
                 continue;
             }
+            if ((ev.kind == LOB_KIND_LEVEL_SET || ev.kind == LOB_KIND_ADD) && !is_valid_book_side(ev.side)) {
+                continue;
+            }
             snap_staging.push_back(ev);
             if (is_last) {
+                size_t emitted_snap = 0;
                 for (const auto& sev : snap_staging) {
                     bool ovf = false;
-                    if (sev.kind == LOB_KIND_LEVEL_SET) {
+                    if (sev.kind == LOB_KIND_LEVEL_SET && is_valid_book_side(sev.side)) {
                         book.set_level(sev.side, sev.price_nano, sev.qty_lots);
                         push_out(sev);
-                    } else if (sev.kind == LOB_KIND_ADD && sev.qty_lots > 0) {
-                        if (book.add_order(sev.order_id, sev.side, sev.price_nano, sev.qty_lots, ovf) && !ovf) {
+                        ++emitted_snap;
+                    } else if (sev.kind == LOB_KIND_ADD && sev.qty_lots > 0 && is_valid_book_side(sev.side)) {
+                        if (book.add_order(sev.order_id, sev.side, sev.price_nano, sev.qty_lots, false, ovf) && !ovf) {
                             push_out(sev);
+                            ++emitted_snap;
                         }
                     } else if (sev.kind == LOB_KIND_CLEAR) {
                         book.clear();
                         push_out(sev);
+                        ++emitted_snap;
                     }
                 }
-                if (!snap_staging.empty()) {
-                    // Guarantee F_LAST on final emitted snapshot record
-                    if (written > 0) {
-                        out_events[written - 1].flags |= LOB_F_LAST;
-                    }
+                if (emitted_snap > 0 && written > 0) {
+                    out_events[written - 1].flags |= LOB_F_LAST;
+                    phase = BookPhase::Continuous;
+                } else {
+                    phase = cfg.require_snapshot_anchor ? BookPhase::Unanchored : BookPhase::Continuous;
                 }
                 snap_staging.clear();
                 in_snap = false;
-                phase = BookPhase::Continuous;
             }
             continue;
         }
 
         if (ev.kind != LOB_KIND_CLEAR && phase == BookPhase::Unanchored) {
-            continue;  // Drop LOB012 unanchored pre-snapshot delta
+            continue;
         }
 
         if (ev.kind != LOB_KIND_CLEAR && ev.price_nano != kDbnUndefPrice) {
             if (cfg.tick_size_nano > 0 && (ev.price_nano % cfg.tick_size_nano) != 0) {
-                continue;  // Drop LOB007 off-grid tick
+                continue;
             }
         }
         if ((ev.kind == LOB_KIND_ADD || ev.kind == LOB_KIND_TRADE) && ev.qty_lots == 0) {
             continue;
         }
+        if ((ev.kind == LOB_KIND_LEVEL_SET || ev.kind == LOB_KIND_ADD) && !is_valid_book_side(ev.side)) {
+            continue;
+        }
+        if (ev.kind == LOB_KIND_MODIFY && ev.side != LOB_SIDE_NONE && !is_valid_book_side(ev.side)) {
+            continue;
+        }
 
         bool emit_ev = true;
+        bool was_cross_add = false;
         if (ev.kind == LOB_KIND_CLEAR) {
             book.clear();
+            cross_add_out_idx.clear();
         } else if (ev.kind == LOB_KIND_LEVEL_SET) {
             book.set_level(ev.side, ev.price_nano, ev.qty_lots);
         } else if (ev.kind == LOB_KIND_ADD) {
             bool ovf = false;
-            if (!book.add_order(ev.order_id, ev.side, ev.price_nano, ev.qty_lots, ovf) || ovf) {
+            const bool track_cross = (phase == BookPhase::Continuous);
+            if (track_cross) {
+                if (ev.side == LOB_SIDE_BID && book.best_ask() != kUndefAsk && ev.price_nano >= book.best_ask()) {
+                    was_cross_add = true;
+                } else if (ev.side == LOB_SIDE_ASK && book.best_bid() != kUndefBid && ev.price_nano <= book.best_bid()) {
+                    was_cross_add = true;
+                }
+            }
+            if (!book.add_order(ev.order_id, ev.side, ev.price_nano, ev.qty_lots, track_cross, ovf) || ovf) {
                 emit_ev = false;
             }
         } else if (ev.kind == LOB_KIND_CANCEL || ev.kind == LOB_KIND_FILL) {
-            if (!book.cancel_order(ev.order_id, ev.qty_lots)) {
+            bool cross_haz = false;
+            int64_t haz_px = 0;
+            int64_t haz_opp = 0;
+            const bool is_explicit_cancel = (ev.kind == LOB_KIND_CANCEL && phase == BookPhase::Continuous);
+            if (!book.cancel_order(ev.order_id, ev.qty_lots, is_explicit_cancel, cross_haz, haz_px, haz_opp)) {
                 emit_ev = false;
+            } else if (cross_haz) {
+                // Elide the unexecuted crossing ADD+CANCEL pair so hftbacktest never hides opposite depth!
+                uint32_t add_pos = cross_add_out_idx.find(ev.order_id);
+                if (add_pos != kNullSlot && add_pos < written) {
+                    keep_mask[add_pos] = 0U;
+                    cross_add_out_idx.erase(ev.order_id);
+                    emit_ev = false;
+                }
+            } else {
+                cross_add_out_idx.erase(ev.order_id);
             }
         } else if (ev.kind == LOB_KIND_MODIFY) {
             bool ovf = false;
-            if (!book.modify_order(ev.order_id, ev.side, ev.price_nano, ev.qty_lots, ovf) || ovf) {
+            cross_add_out_idx.erase(ev.order_id);
+            if (!book.modify_order(ev.order_id, ev.side, ev.price_nano, ev.qty_lots, phase == BookPhase::Continuous, ovf) || ovf) {
                 emit_ev = false;
             }
         } else if (ev.kind == LOB_KIND_TRADE) {
@@ -985,36 +1184,44 @@ int loblint_sanitize_buffer(
             int64_t ba = book.best_ask();
             if (phase == BookPhase::Continuous && bb != kUndefBid && ba != kUndefAsk && bb < ba) {
                 if (ev.price_nano < bb || ev.price_nano > ba) {
-                    emit_ev = false;  // Drop phantom off-book trade-through
+                    emit_ev = false;
                 }
             }
         }
 
         if (emit_ev) {
-            // Un sequence sanitized stream or reset seq tracking cleanly? Wait: if we dropped a malformed mid-stream
-            // event, clear `seq` to 0 on sanitized output or renumber monotonically per channel so downstream
-            // verifiers see a dense gap-fenced stream!
             if (ev.seq > 0) {
-                // Re-index sequence densely per channel between GAP_RESET barriers
                 ev.seq = 0;
             }
-            push_out(ev);
-        } else if (is_last && written > 0) {
-            out_events[written - 1].flags |= LOB_F_LAST;
+            size_t out_pos = push_out(ev);
+            if (was_cross_add && out_pos != kNullSlot) {
+                cross_add_out_idx.erase(ev.order_id);
+                cross_add_out_idx.insert(ev.order_id, static_cast<uint32_t>(out_pos));
+            }
+        } else if (is_last) {
+            // Propagate F_LAST backward to last surviving record if current record was dropped
+            for (size_t back = written; back > 0; --back) {
+                if (keep_mask[back - 1] != 0U) {
+                    out_events[back - 1].flags |= LOB_F_LAST;
+                    break;
+                }
+            }
         }
 
-        // Fence persistent crossed books or binary complement overflows at packet commit
         if (is_last && phase == BookPhase::Continuous) {
             int64_t bb = book.best_bid();
             int64_t ba = book.best_ask();
             bool crossed = (bb != kUndefBid && ba != kUndefAsk && bb >= ba);
             int64_t max_sum = (cfg.complement_sum_max_nano > 0) ? cfg.complement_sum_max_nano : 1000000000LL;
             bool comp_crossed = (cfg.complement_instrument_id != 0
+                && leg_phase[0] == BookPhase::Continuous
+                && leg_phase[1] == BookPhase::Continuous
                 && primary_book.best_bid() != kUndefBid
                 && comp_book.best_bid() != kUndefBid
                 && (primary_book.best_bid() + comp_book.best_bid()) > max_sum);
             if (crossed || comp_crossed) {
                 book.clear();
+                cross_add_out_idx.clear();
                 CanonicalEvent clr{};
                 clr.ts_event_ns = ev.ts_event_ns;
                 clr.ts_recv_ns = ev.ts_recv_ns;
@@ -1032,22 +1239,28 @@ int loblint_sanitize_buffer(
         }
     }
 
-    // Re-stamp dense monotonic sequence numbers (1..K) within each clean segment between GAP_RESETs
-    uint64_t clean_seq_by_chan[64] = {0};
+    // Compact elided LOB013 crossing ADD records and re-stamp dense per-channel sequence numbers
+    size_t compacted = 0;
+    std::vector<uint64_t> clean_seq_by_chan(kNumChannels, 0ULL);
     for (size_t idx = 0; idx < written; ++idx) {
-        uint16_t ch = static_cast<uint16_t>(out_events[idx].channel_id & 63U);
-        if (out_events[idx].kind == LOB_KIND_GAP_RESET) {
-            clean_seq_by_chan[ch] = 0;
-            out_events[idx].seq = 0;
-        } else if (out_events[idx].kind != LOB_KIND_STATUS) {
-            clean_seq_by_chan[ch] += 1;
-            out_events[idx].seq = clean_seq_by_chan[ch];
+        if (keep_mask[idx] == 0U) {
+            continue;
         }
+        CanonicalEvent e = out_events[idx];
+        const size_t ch = static_cast<size_t>(e.channel_id);
+        if (e.kind == LOB_KIND_GAP_RESET) {
+            clean_seq_by_chan[ch] = 0;
+            e.seq = 0;
+        } else if (e.kind != LOB_KIND_STATUS) {
+            clean_seq_by_chan[ch] += 1;
+            e.seq = clean_seq_by_chan[ch];
+        }
+        out_events[compacted++] = e;
     }
 
-    *out_n_events = written;
+    *out_n_events = compacted;
     if (out_summary) {
-        loblint_verify_buffer(out_events, written, &cfg, out_summary, nullptr, 0, nullptr);
+        loblint_verify_buffer(out_events, compacted, &cfg, out_summary, nullptr, 0, nullptr);
     }
     return 0;
 }
@@ -1063,7 +1276,6 @@ int loblint_decode_dbn_mbo_bytes(
         return -1;
     }
     size_t offset = 0;
-    // DBN metadata header begins with magic "DBN" (3 bytes) + version (1 byte) + frame_length (uint32_t LE)
     if (n_bytes >= 8 && raw_bytes[0] == 'D' && raw_bytes[1] == 'B' && raw_bytes[2] == 'N') {
         uint32_t meta_len = 0;
         std::memcpy(&meta_len, raw_bytes + 4, sizeof(uint32_t));
@@ -1082,7 +1294,6 @@ int loblint_decode_dbn_mbo_bytes(
         if (rec_bytes < sizeof(DbnRecordHeader) || offset + rec_bytes > n_bytes) {
             break;
         }
-        // rtype 0xA0 == MBO (160)
         if (hd.rtype == 0xA0 && rec_bytes >= sizeof(DbnMboRecord) && count < max_out_events) {
             DbnMboRecord m{};
             std::memcpy(&m, raw_bytes + offset, sizeof(DbnMboRecord));
